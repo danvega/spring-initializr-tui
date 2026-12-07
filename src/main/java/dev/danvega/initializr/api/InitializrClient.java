@@ -23,6 +23,7 @@ public class InitializrClient {
     private static final String USER_AGENT = loadUserAgent();
     private final HttpClient httpClient;
     private final JsonMapper jsonMapper;
+    private final String baseUrl;
 
     private static String loadUserAgent() {
         try (var in = InitializrClient.class.getResourceAsStream("/application.properties")) {
@@ -41,10 +42,15 @@ public class InitializrClient {
     }
 
     public InitializrClient() {
-        this.httpClient = HttpClient.newBuilder()
+        this(HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
+                .build(), BASE_URL);
+    }
+
+    InitializrClient(HttpClient httpClient, String baseUrl) {
+        this.httpClient = httpClient;
         this.jsonMapper = JsonMapper.builder().build();
+        this.baseUrl = baseUrl;
     }
 
     /**
@@ -121,19 +127,27 @@ public class InitializrClient {
      * Returns the path to the downloaded ZIP.
      */
     public Path generateProject(ProjectConfig config, Path outputDir) throws IOException, InterruptedException {
-        var uri = URI.create(BASE_URL + "/starter.zip?" + buildQueryString(config));
+        var uri = URI.create(baseUrl + "/starter.zip?" + buildQueryString(config));
         var request = HttpRequest.newBuilder()
                 .uri(uri)
                 .GET()
                 .build();
 
-        var zipPath = outputDir.resolve(config.getArtifactId() + ".zip");
-        var response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(zipPath));
-        if (response.statusCode() != 200) {
-            Files.deleteIfExists(zipPath);
-            throw new IOException("Failed to generate project: HTTP " + response.statusCode());
+        Path zipPath = Files.createTempFile(outputDir, "spring-initializr-", ".zip");
+        try {
+            var response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(zipPath));
+            if (response.statusCode() != 200) {
+                throw new IOException("Failed to generate project: HTTP " + response.statusCode());
+            }
+            return response.body();
+        } catch (IOException | InterruptedException e) {
+            try {
+                Files.deleteIfExists(zipPath);
+            } catch (IOException cleanupException) {
+                e.addSuppressed(cleanupException);
+            }
+            throw e;
         }
-        return response.body();
     }
 
     private String buildQueryString(ProjectConfig config) {
