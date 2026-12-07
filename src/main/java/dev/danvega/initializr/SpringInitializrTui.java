@@ -539,12 +539,17 @@ public class SpringInitializrTui extends ToolkitApp {
 
                 Path outputDir = Path.of("").toAbsolutePath();
                 Path zipPath = client.generateProject(config, outputDir);
-
-                generateScreen.setGenerating(0.6, "Extracting project...");
-
                 Path projectDir = outputDir.resolve(config.getArtifactId());
-                extractZip(zipPath, projectDir);
-                Files.deleteIfExists(zipPath);
+                try {
+                    generateScreen.setGenerating(0.6, "Extracting project...");
+                    extractZip(zipPath, projectDir);
+                } finally {
+                    try {
+                        Files.deleteIfExists(zipPath);
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup of the temporary ZIP file
+                    }
+                }
 
                 generateScreen.setGenerating(0.8, "Detecting IDEs...");
 
