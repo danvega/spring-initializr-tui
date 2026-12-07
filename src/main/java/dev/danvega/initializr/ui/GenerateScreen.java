@@ -14,37 +14,43 @@ import static dev.tamboui.toolkit.Toolkit.*;
  */
 public class GenerateScreen {
 
-    public enum State { GENERATING, SUCCESS, ERROR }
+    public enum State { GENERATING, CONFIRM_OVERWRITE, SUCCESS, ERROR }
 
-    private State state = State.GENERATING;
-    private double progress = 0.0;
-    private String statusMessage = "Generating project...";
-    private Path projectDir;
-    private List<IdeLauncher.DetectedIde> detectedIdes = List.of();
+    private volatile State state = State.GENERATING;
+    private volatile double progress = 0.0;
+    private volatile String statusMessage = "Generating project...";
+    private volatile Path projectDir;
+    private volatile List<IdeLauncher.DetectedIde> detectedIdes = List.of();
     private int selectedIdeIndex = 0;
-    private String errorMessage;
-    private String postGenerateCommand = "";
+    private volatile String errorMessage;
+    private volatile String postGenerateCommand = "";
 
     public void setGenerating(double progress, String message) {
-        this.state = State.GENERATING;
         this.progress = progress;
         this.statusMessage = message;
+        this.state = State.GENERATING;
+    }
+
+    public void setConfirmOverwrite(Path projectDir) {
+        this.projectDir = projectDir;
+        this.state = State.CONFIRM_OVERWRITE;
     }
 
     public static final String TERMINAL_SENTINEL = "__terminal__";
 
     public void setSuccess(Path projectDir, List<IdeLauncher.DetectedIde> ides) {
-        this.state = State.SUCCESS;
         this.projectDir = projectDir;
         var list = new ArrayList<>(ides);
         list.add(new IdeLauncher.DetectedIde("Open in Terminal", TERMINAL_SENTINEL, null));
         this.detectedIdes = list;
+        this.selectedIdeIndex = 0;
         this.progress = 1.0;
+        this.state = State.SUCCESS;
     }
 
     public void setError(String message) {
-        this.state = State.ERROR;
         this.errorMessage = message;
+        this.state = State.ERROR;
     }
 
     public State getState() { return state; }
@@ -71,6 +77,7 @@ public class GenerateScreen {
     public Element render() {
         return switch (state) {
             case GENERATING -> renderGenerating();
+            case CONFIRM_OVERWRITE -> renderConfirmOverwrite();
             case SUCCESS -> renderSuccess();
             case ERROR -> renderError();
         };
@@ -136,13 +143,30 @@ public class GenerateScreen {
         ).rounded().borderColor(t.success()).id("success-panel");
     }
 
+    private Element renderConfirmOverwrite() {
+        var t = ThemeManager.current();
+        return panel("Directory Already Exists",
+                column(
+                        text("  Target directory is not empty: " + projectDir).fg(t.accent()).bold(),
+                        text(""),
+                        text("  Generating here will overwrite existing project files.").fg(t.text()),
+                        text(""),
+                        row(
+                                text("  [y] Overwrite  ").fg(t.error()).bold(),
+                                text("  [n / Esc] Cancel  ").fg(t.text()),
+                                text("  [q] Quit  ").fg(t.textDim())
+                        )
+                )
+        ).rounded().borderColor(t.accent()).id("confirm-overwrite-panel");
+    }
+
     private Element renderError() {
         var t = ThemeManager.current();
         return panel("Error",
                 column(
                         text("  " + errorMessage).fg(t.error()),
                         text(""),
-                        text("  Press [r] to retry or [q] to quit").fg(t.textDim())
+                        text("  Press [r] to retry, [Esc] to go back, or [q] to quit").fg(t.textDim())
                 )
         ).rounded().borderColor(t.error()).id("error-panel");
     }

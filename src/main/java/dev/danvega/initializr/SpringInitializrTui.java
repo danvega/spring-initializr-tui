@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.nio.file.attribute.PosixFilePermission;
@@ -33,14 +34,34 @@ public class SpringInitializrTui extends ToolkitApp {
 
     enum Screen { SPLASH, MAIN, EXPLORE, GENERATE, HELP, THEME }
 
+    enum TargetStatus { READY, NON_EMPTY_DIRECTORY, NOT_A_DIRECTORY }
+
     private volatile Screen currentScreen = Screen.SPLASH;
     private Screen previousScreen = Screen.MAIN;
-    private final InitializrClient client = new InitializrClient();
-    private final ConfigStore configStore = new ConfigStore();
+    private volatile Screen generationOriginScreen = Screen.MAIN;
+    private final InitializrClient client;
+    private final ConfigStore configStore;
+    private final Supplier<Path> outputDirSupplier;
+    private final Supplier<List<IdeLauncher.DetectedIde>> ideDetector;
     private final ProjectConfig config = new ProjectConfig();
     private final GenerateScreen generateScreen = new GenerateScreen();
     private final HelpScreen helpScreen = new HelpScreen();
     private final ThemeScreen themeScreen = new ThemeScreen();
+
+    private volatile CompletableFuture<Void> activeGeneration = CompletableFuture.completedFuture(null);
+
+    public SpringInitializrTui() {
+        this(new InitializrClient(), new ConfigStore(), () -> Path.of("").toAbsolutePath(), IdeLauncher::detectIdes);
+    }
+
+    SpringInitializrTui(InitializrClient client, ConfigStore configStore,
+                        Supplier<Path> outputDirSupplier,
+                        Supplier<List<IdeLauncher.DetectedIde>> ideDetector) {
+        this.client = client;
+        this.configStore = configStore;
+        this.outputDirSupplier = outputDirSupplier;
+        this.ideDetector = ideDetector;
+    }
 
     private volatile InitializrMetadata.Metadata metadata;
     private volatile MainScreen mainScreen;
@@ -113,7 +134,7 @@ public class SpringInitializrTui extends ToolkitApp {
                 .onKeyEvent(this::handleKeyEvent);
     }
 
-    private EventResult handleKeyEvent(KeyEvent event) {
+    EventResult handleKeyEvent(KeyEvent event) {
         boolean typingInThemeSearch = currentScreen == Screen.THEME && event.isChar('q');
         if (event.isQuit() && !isTextFieldFocused() && !typingInThemeSearch) {
             quit();
@@ -377,6 +398,17 @@ public class SpringInitializrTui extends ToolkitApp {
             currentScreen = Screen.HELP;
             return EventResult.HANDLED;
         }
+        if (generateScreen.getState() == GenerateScreen.State.CONFIRM_OVERWRITE) {
+            if (event.isCharIgnoreCase('y')) {
+                startGeneration(true);
+                return EventResult.HANDLED;
+            }
+            if (event.isCharIgnoreCase('n') || event.isCancel()) {
+                currentScreen = generationOriginScreen;
+                return EventResult.HANDLED;
+            }
+            return EventResult.UNHANDLED;
+        }
         if (generateScreen.getState() == GenerateScreen.State.SUCCESS) {
             if (event.isUp() || event.isCharIgnoreCase('k')) {
                 generateScreen.moveIdeUp();
@@ -398,6 +430,10 @@ public class SpringInitializrTui extends ToolkitApp {
         if (generateScreen.getState() == GenerateScreen.State.ERROR) {
             if (event.isChar('r')) {
                 startGeneration();
+                return EventResult.HANDLED;
+            }
+            if (event.isCancel()) {
+                currentScreen = generationOriginScreen;
                 return EventResult.HANDLED;
             }
         }
@@ -428,7 +464,7 @@ public class SpringInitializrTui extends ToolkitApp {
     }
 
     private boolean isTextFieldFocused() {
-        if (mainScreen == null) return false;
+        if (currentScreen != Screen.MAIN || mainScreen == null) return false;
         // Suppress global shortcuts while searching (#15) or while editing a
         // text field in vim insert mode (#18).
         return mainScreen.isSearchMode() || (vimInsertMode && isOnTextFieldArea());
@@ -529,26 +565,64 @@ public class SpringInitializrTui extends ToolkitApp {
         return result;
     }
 
-    private void startGeneration() {
+    ProjectConfig getConfig() { return config; }
+    GenerateScreen getGenerateScreen() { return generateScreen; }
+    Screen getCurrentScreen() { return currentScreen; }
+    void setCurrentScreen(Screen screen) { this.currentScreen = screen; }
+    void setMainScreen(MainScreen mainScreen) { this.mainScreen = mainScreen; }
+    void setExploreScreen(ExploreScreen exploreScreen) { this.exploreScreen = exploreScreen; }
+    CompletableFuture<Void> getActiveGeneration() { return activeGeneration; }
+
+    CompletableFuture<Void> startGeneration() {
+        return startGeneration(false);
+    }
+
+    CompletableFuture<Void> startGeneration(boolean overwriteConfirmed) {
+        if (currentScreen != Screen.GENERATE && currentScreen != Screen.HELP) {
+            generationOriginScreen = currentScreen;
+        }
+
+        Path outputDir = outputDirSupplier.get().toAbsolutePath().normalize();
+        Path projectDir;
+        try {
+            projectDir = resolveProjectDir(outputDir, config.getArtifactId());
+            TargetStatus status = inspectTargetDirectory(projectDir);
+            if (status == TargetStatus.NOT_A_DIRECTORY) {
+                currentScreen = Screen.GENERATE;
+                generateScreen.setError("Target path already exists and is not a directory: " + projectDir);
+                activeGeneration = CompletableFuture.completedFuture(null);
+                return activeGeneration;
+            }
+            if (status == TargetStatus.NON_EMPTY_DIRECTORY && !overwriteConfirmed) {
+                currentScreen = Screen.GENERATE;
+                generateScreen.setConfirmOverwrite(projectDir);
+                activeGeneration = CompletableFuture.completedFuture(null);
+                return activeGeneration;
+            }
+        } catch (IOException e) {
+            currentScreen = Screen.GENERATE;
+            generateScreen.setError("Generation failed: " + e.getMessage());
+            activeGeneration = CompletableFuture.completedFuture(null);
+            return activeGeneration;
+        }
+
         currentScreen = Screen.GENERATE;
         generateScreen.setGenerating(0.1, "Generating project...");
 
-        CompletableFuture.runAsync(() -> {
+        activeGeneration = CompletableFuture.runAsync(() -> {
+            Path zipPath = null;
             try {
                 generateScreen.setGenerating(0.3, "Downloading project...");
 
-                Path outputDir = Path.of("").toAbsolutePath();
-                Path zipPath = client.generateProject(config, outputDir);
+                zipPath = client.generateProject(config, outputDir);
 
                 generateScreen.setGenerating(0.6, "Extracting project...");
 
-                Path projectDir = outputDir.resolve(config.getArtifactId());
-                extractZip(zipPath, projectDir);
-                Files.deleteIfExists(zipPath);
+                extractZip(zipPath, projectDir, overwriteConfirmed);
 
                 generateScreen.setGenerating(0.8, "Detecting IDEs...");
 
-                var ides = IdeLauncher.detectIdes();
+                var ides = ideDetector.get();
 
                 var prefs = configStore.load();
                 prefs.setLastProjectType(config.getProjectType());
@@ -564,8 +638,42 @@ public class SpringInitializrTui extends ToolkitApp {
                 generateScreen.setSuccess(projectDir, ides);
             } catch (Exception e) {
                 generateScreen.setError("Generation failed: " + e.getMessage());
+            } finally {
+                if (zipPath != null) {
+                    try {
+                        Files.deleteIfExists(zipPath);
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         });
+        return activeGeneration;
+    }
+
+    static Path resolveProjectDir(Path outputDir, String artifactId) throws IOException {
+        if (artifactId == null || artifactId.isBlank()) {
+            throw new IOException("Artifact ID must not be blank");
+        }
+        Path base = outputDir.toAbsolutePath().normalize();
+        Path candidate = base.resolve(artifactId).normalize();
+        if (candidate.getParent() == null || !candidate.getParent().equals(base) || candidate.equals(base)) {
+            throw new IOException("Invalid artifact ID: " + artifactId);
+        }
+        return candidate;
+    }
+
+    static TargetStatus inspectTargetDirectory(Path targetDir) throws IOException {
+        if (!Files.exists(targetDir, LinkOption.NOFOLLOW_LINKS)) {
+            return TargetStatus.READY;
+        }
+        if (!Files.isDirectory(targetDir)) {
+            return TargetStatus.NOT_A_DIRECTORY;
+        }
+        try (var entries = Files.list(targetDir)) {
+            return entries.findAny().isPresent()
+                    ? TargetStatus.NON_EMPTY_DIRECTORY
+                    : TargetStatus.READY;
+        }
     }
 
     private void launchIde() {
@@ -596,27 +704,43 @@ public class SpringInitializrTui extends ToolkitApp {
         }
     }
 
-    private void extractZip(Path zipPath, Path destDir) throws IOException {
-        Files.createDirectories(destDir);
+    void extractZip(Path zipPath, Path destDir, boolean allowOverwrite) throws IOException {
+        Path normalizedDestDir = destDir.toAbsolutePath().normalize();
+        TargetStatus status = inspectTargetDirectory(normalizedDestDir);
+        if (status == TargetStatus.NOT_A_DIRECTORY) {
+            throw new IOException("Target path already exists and is not a directory: " + normalizedDestDir);
+        }
+        if (status == TargetStatus.NON_EMPTY_DIRECTORY && !allowOverwrite) {
+            throw new IOException("Target directory already exists and is not empty: " + normalizedDestDir);
+        }
+
+        Files.createDirectories(normalizedDestDir);
         try (var zis = new ZipInputStream(Files.newInputStream(zipPath))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
-                Path entryPath = destDir.resolve(entry.getName()).normalize();
-                if (!entryPath.startsWith(destDir)) {
+                Path entryPath = normalizedDestDir.resolve(entry.getName()).normalize();
+                if (!entryPath.startsWith(normalizedDestDir)) {
                     throw new IOException("Bad zip entry: " + entry.getName());
                 }
                 if (entry.isDirectory()) {
                     Files.createDirectories(entryPath);
                 } else {
+                    if (entryPath.equals(normalizedDestDir)) {
+                        throw new IOException("Bad zip entry: " + entry.getName());
+                    }
                     Files.createDirectories(entryPath.getParent());
-                    Files.copy(zis, entryPath, StandardCopyOption.REPLACE_EXISTING);
+                    if (allowOverwrite) {
+                        Files.copy(zis, entryPath, StandardCopyOption.REPLACE_EXISTING);
+                    } else {
+                        Files.copy(zis, entryPath);
+                    }
                 }
             }
         }
-        makeExecutable(destDir, "gradlew", "mvnw");
+        makeExecutable(normalizedDestDir, "gradlew", "mvnw");
 
         if ("yaml".equals(config.getApplicationFormat())) {
-            convertPropertiesToYaml(destDir);
+            convertPropertiesToYaml(normalizedDestDir);
         }
     }
 
