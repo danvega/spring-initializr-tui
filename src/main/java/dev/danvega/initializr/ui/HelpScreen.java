@@ -52,7 +52,9 @@ public class HelpScreen {
                                 shortcutRow("k j", "Select IDE (vim)"),
                                 shortcutRow("Enter", "Launch selected IDE"),
                                 shortcutRow("g", "Back to main screen"),
+                                shortcutRow("y / n", "Confirm or cancel overwrite"),
                                 shortcutRow("r", "Retry on error"),
+                                shortcutRow("Esc", "Back to main screen on error"),
                                 text(""),
                                 text(""),
                                 row(

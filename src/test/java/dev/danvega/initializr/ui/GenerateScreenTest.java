@@ -43,6 +43,16 @@ class GenerateScreenTest {
         assertThat(screen.getState()).isEqualTo(GenerateScreen.State.ERROR);
     }
 
+    @Test
+    void setConfirmOverwrite_transitionsToConfirmOverwriteAndRenders() {
+        Path targetDir = Path.of("/tmp/overwrite-test");
+        screen.setConfirmOverwrite(targetDir);
+
+        assertThat(screen.getState()).isEqualTo(GenerateScreen.State.CONFIRM_OVERWRITE);
+        assertThat(screen.getProjectDir()).isEqualTo(targetDir);
+        assertThat(screen.render()).isNotNull();
+    }
+
     // --- IDE navigation ---
 
     @Test
